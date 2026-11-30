@@ -1,0 +1,288 @@
+"""
+Python_Algorithm.py
+NIU-BiLSTM: Nested Inception Units + attention-augmented BiLSTM for protein secondary
+structure prediction (Q8, with Q3 obtained by label reduction).
+
+Implements, from the manuscript:
+  * Nested Inception Unit (Eq. 14-18)          -> NestedInceptionUnit
+  * Squeeze-and-excitation channel attention (Eq. 19-20) -> SEAttention
+  * 3 x BiLSTM (hidden 256), 8-head self-attention, FFN 512-2048-512 (Eq. 21-35)
+  * Weighted cross-entropy + L2 (Eq. 38-40)
+  * Training procedure of Algorithm 1: Adam, lr 1e-3, cosine annealing after epoch 80,
+    150 epochs, early stopping on validation Q8 (patience 3)
+
+IMPORTANT - assumptions where the manuscript is ambiguous (see Supplementary file, Table S3):
+  * NIU-1 has 5 paths x 64 channels = 320 but Table 5 lists 384 output channels; a 1x1
+    projection to `out_channels` is used when the concatenation size differs.
+  * Dilation sets follow Eq. 16 ({1,2,4,8} max). Table 5 / Sec. 3.7.2 mention d up to 16;
+    pass `--max_dilation 16` to add a d=16 branch to the 3x3/5x5 paths.
+  * Parameter count will therefore NOT exactly equal the 9,097,512 reported in Table 5.
+    The script prints the actual number.
+
+Usage
+    python Python_Algorithm.py --smoke-test
+    python Python_Algorithm.py train --train_dir data/train --val_dir data/val --test_dir data/cb513 --out_dir runs/exp1
+    python Python_Algorithm.py evaluate --ckpt runs/exp1/best.pt --test_dir data/casp12
+Data format: one .npz per protein with x (L,54) float32 and y (L,) int64 (Q8 indices, see Python_Codes.py).
+"""
+from __future__ import annotations
+import argparse, csv, math, random, time
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
+from torch.utils.data import Dataset, DataLoader
+
+import Python_Codes as pc
+
+# ----------------------------------------------------------------------------
+# Model
+# ----------------------------------------------------------------------------
+# (kernel, dilations) per path; Eq. 16 for the first five paths. The 6th path (k=11) is only
+# used by NIU-2 and is not specified in the manuscript (assumed d={1,2}).
+PATHS_NIU1 = [(1, (1,)), (3, (1, 2, 4, 8)), (5, (1, 2, 4, 8)), (7, (1, 2, 4)), (9, (1, 2))]
+PATHS_NIU2 = PATHS_NIU1 + [(11, (1, 2))]
+
+
+class NestedInceptionUnit(nn.Module):
+    """F_k = BatchNorm(ReLU(sum_d W_{k,d} (*)_{r_k,d} E + b_k));  NIU = Concat[F_1..F_K]  (Eq. 14-15)."""
+
+    def __init__(self, in_ch: int, path_ch: int, paths, out_ch: int | None = None, max_dilation: int = 8):
+        super().__init__()
+        self.paths = nn.ModuleList()
+        for k, dils in paths:
+            dils = list(dils)
+            if max_dilation > 8 and k in (3, 5) and max_dilation not in dils:
+                dils.append(max_dilation)
+            convs = nn.ModuleList([nn.Conv1d(in_ch, path_ch, k, dilation=d, padding=d * (k - 1) // 2, bias=(i == 0))
+                                   for i, d in enumerate(dils)])
+            self.paths.append(nn.ModuleDict({"convs": convs, "bn": nn.BatchNorm1d(path_ch)}))
+        cat = path_ch * len(paths)
+        self.proj = nn.Identity() if (out_ch is None or out_ch == cat) else nn.Conv1d(cat, out_ch, 1)
+        self.out_channels = out_ch or cat
+
+    def forward(self, x):                                     # x: (B, C, L)
+        outs = []
+        for p in self.paths:
+            s = sum(conv(x) for conv in p["convs"])
+            outs.append(p["bn"](F.relu(s)))
+        return self.proj(torch.cat(outs, dim=1))
+
+
+class SEAttention(nn.Module):
+    """Eq. 19-20: A = sigmoid(W2 ReLU(W1 GAP(x))),  out = A * x   (reduction r = 16, masked GAP)."""
+
+    def __init__(self, ch: int, r: int = 16):
+        super().__init__()
+        self.fc1, self.fc2 = nn.Linear(ch, ch // r), nn.Linear(ch // r, ch)
+
+    def forward(self, x, mask):                               # x (B,C,L), mask (B,L) bool
+        m = mask.unsqueeze(1).float()
+        gap = (x * m).sum(-1) / m.sum(-1).clamp(min=1)
+        a = torch.sigmoid(self.fc2(F.relu(self.fc1(gap))))
+        return x * a.unsqueeze(-1)
+
+
+class NIUBiLSTM(nn.Module):
+    def __init__(self, in_dim=pc.FEATURE_DIM, n_classes=8, embed=128, niu1_ch=(64, 384), niu2_ch=(96, 576),
+                 lstm_hidden=256, lstm_layers=3, heads=8, ffn=2048, max_dilation=8):
+        super().__init__()
+        self.embed = nn.Sequential(nn.Linear(in_dim, embed), nn.ReLU(), nn.Dropout(0.1))      # L1
+        self.niu1 = NestedInceptionUnit(embed, niu1_ch[0], PATHS_NIU1, niu1_ch[1], max_dilation)  # L2
+        self.se1 = SEAttention(niu1_ch[1])                                                     # L3
+        self.res_proj = nn.Conv1d(embed, niu1_ch[1], 1)                                        # residual path (dims differ)
+        self.ln1 = nn.LayerNorm(niu1_ch[1])                                                    # L4
+        self.niu2 = NestedInceptionUnit(niu1_ch[1], niu2_ch[0], PATHS_NIU2, niu2_ch[1], max_dilation)  # L5
+        self.se2 = SEAttention(niu2_ch[1])                                                     # L6
+        self.sdrop = nn.Dropout1d(0.2)                                                         # L7
+        self.lstm = nn.LSTM(niu2_ch[1], lstm_hidden, lstm_layers, batch_first=True,
+                            bidirectional=True, dropout=0.3)                                   # L8-L10
+        d = 2 * lstm_hidden
+        self.mha = nn.MultiheadAttention(d, heads, batch_first=True)                           # L11 (d_k = d_v = 64)
+        self.ffn = nn.Sequential(nn.Linear(d, ffn), nn.GELU(), nn.Linear(ffn, d))              # L12
+        self.ln2 = nn.LayerNorm(d)                                                             # L13
+        self.out = nn.Linear(d, n_classes)                                                     # L14 (softmax in the loss)
+
+    def forward(self, x, mask):                               # x (B,L,F), mask (B,L)
+        h = self.embed(x)                                     # (B,L,128)
+        h = h.transpose(1, 2)                                 # (B,128,L)
+        z = self.se1(self.niu1(h), mask)
+        z = self.ln1((z + self.res_proj(h)).transpose(1, 2)).transpose(1, 2)
+        z = self.sdrop(self.se2(self.niu2(z), mask)).transpose(1, 2)        # (B,L,576)
+        lengths = mask.sum(1).cpu()
+        packed = pack_padded_sequence(z, lengths, batch_first=True, enforce_sorted=False)
+        r, _ = self.lstm(packed)
+        r, _ = pad_packed_sequence(r, batch_first=True, total_length=x.size(1))            # (B,L,512)
+        a, _ = self.mha(r, r, r, key_padding_mask=~mask, need_weights=False)
+        o = self.ln2(r + self.ffn(a))
+        return self.out(o)                                    # logits (B,L,8)
+
+
+def count_params(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+# ----------------------------------------------------------------------------
+# Data
+# ----------------------------------------------------------------------------
+class ProteinDataset(Dataset):
+    def __init__(self, folder, max_len=pc.MAX_LEN, train=False):
+        self.items = []
+        for f in pc.list_proteins(folder):
+            x, y = pc.load_protein(f)
+            self.items += pc.sliding_windows(x, y, max_len) if train else [(x, y)]
+
+    def __len__(self): return len(self.items)
+    def __getitem__(self, i): return self.items[i]
+
+
+def length_bucketed_batches(lengths, batch_size, shuffle, seed=0):
+    """Group sequences of similar length (Sec. 3.3.5) to limit padding."""
+    idx = list(range(len(lengths)))
+    rng = random.Random(seed)
+    if shuffle: rng.shuffle(idx)
+    chunks = [sorted(idx[i:i + batch_size * 50], key=lambda j: lengths[j]) for i in range(0, len(idx), batch_size * 50)]
+    batches = [c[i:i + batch_size] for c in chunks for i in range(0, len(c), batch_size)]
+    if shuffle: rng.shuffle(batches)
+    return batches
+
+
+def collate(batch):
+    X, Y, M = pc.pad_batch([b[0] for b in batch], [b[1] for b in batch])
+    return torch.from_numpy(X), torch.from_numpy(Y), torch.from_numpy(M)
+
+
+def make_loader(ds, batch_size, shuffle, seed=0):
+    lengths = [len(it[0]) for it in ds.items]
+    return DataLoader(ds, batch_sampler=length_bucketed_batches(lengths, batch_size, shuffle, seed), collate_fn=collate)
+
+
+# ----------------------------------------------------------------------------
+# Training / evaluation (Algorithm 1)
+# ----------------------------------------------------------------------------
+def l2_penalty(model, lam):
+    return lam * sum((p ** 2).sum() for n, p in model.named_parameters() if p.ndim > 1)      # Eq. 40 (weights only)
+
+
+@torch.no_grad()
+def evaluate(model, loader, device, weights=None):
+    model.eval()
+    ys, ps, loss_sum, n = [], [], 0.0, 0
+    for X, Y, M in loader:
+        X, Y, M = X.to(device), Y.to(device), M.to(device)
+        logits = model(X, M)
+        loss = F.cross_entropy(logits.transpose(1, 2), Y, weight=weights, ignore_index=-100, reduction="sum")
+        loss_sum += loss.item(); n += int(M.sum())
+        ys.append(Y[M].cpu().numpy()); ps.append(logits.argmax(-1)[M].cpu().numpy())
+    y, p = np.concatenate(ys), np.concatenate(ps)
+    cm = pc.confusion_matrix(y, p)
+    return dict(loss=loss_sum / max(n, 1), q8=pc.q_accuracy(y, p),
+                q3=pc.q_accuracy(pc.q8_to_q3(y), pc.q8_to_q3(p)), cm=cm)
+
+
+def module_grad_norms(model):
+    groups = ["embed", "niu1", "se1", "niu2", "se2", "lstm", "mha", "ffn", "out"]
+    out = {}
+    for g in groups:
+        sq = sum((p.grad.detach() ** 2).sum().item() for p in getattr(model, g).parameters() if p.grad is not None)
+        out[g] = math.sqrt(sq)
+    return out
+
+
+def train(args):
+    torch.manual_seed(args.seed); np.random.seed(args.seed); random.seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+    out = Path(args.out_dir); out.mkdir(parents=True, exist_ok=True)
+    tr, va = ProteinDataset(args.train_dir, train=True), ProteinDataset(args.val_dir)
+    w = torch.from_numpy(pc.class_weights([y for _, y in tr.items])).to(device)
+    model = NIUBiLSTM(max_dilation=args.max_dilation).to(device)
+    print(f"trainable parameters: {count_params(model):,}   device: {device}")
+    opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    cos = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(args.epochs - args.cosine_start, 1))
+    tl = make_loader(tr, args.batch_size, True, args.seed)
+    vl = make_loader(va, args.batch_size, False)
+
+    log_f, gn_f = open(out / "training_log.csv", "w", newline=""), open(out / "grad_norms.csv", "w", newline="")
+    cls = list(pc.Q8_LABELS)
+    log = csv.writer(log_f); gnl = csv.writer(gn_f)
+    log.writerow(["epoch", "lr", "train_loss", "val_loss", "train_q3", "train_q8", "val_q3", "val_q8"] +
+                 [f"val_f1_{c}" for c in cls] + [f"val_recall_{c}" for c in cls])
+    gnl.writerow(["epoch", "embed", "niu1", "se1", "niu2", "se2", "lstm", "mha", "ffn", "out"])
+    best, bad = -1.0, 0
+    for epoch in range(1, args.epochs + 1):
+        model.train(); t0 = time.time()
+        ys, ps, tot, cnt = [], [], 0.0, 0
+        gsum = {}; nb = 0
+        for X, Y, M in tl:                                     # Algorithm 1: forward, loss, backprop, update
+            X, Y, M = X.to(device), Y.to(device), M.to(device)
+            logits = model(X, M)
+            loss = F.cross_entropy(logits.transpose(1, 2), Y, weight=w, ignore_index=-100) + l2_penalty(model, args.l2)
+            opt.zero_grad(set_to_none=True); loss.backward()
+            if args.clip > 0: nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+            for k, v in module_grad_norms(model).items(): gsum[k] = gsum.get(k, 0) + v
+            nb += 1
+            opt.step()
+            tot += loss.item() * int(M.sum()); cnt += int(M.sum())
+            ys.append(Y[M].cpu().numpy()); ps.append(logits.argmax(-1)[M].detach().cpu().numpy())
+        if epoch > args.cosine_start: cos.step()
+        y, p = np.concatenate(ys), np.concatenate(ps)
+        v = evaluate(model, vl, device, w)
+        rep = pc.per_class_report(v["cm"])
+        log.writerow([epoch, opt.param_groups[0]["lr"], tot / cnt, v["loss"], pc.q_accuracy(pc.q8_to_q3(y), pc.q8_to_q3(p)),
+                      pc.q_accuracy(y, p), v["q3"], v["q8"]] + [r["f1"] / 100 for r in rep] + [r["recall"] / 100 for r in rep])
+        gnl.writerow([epoch] + [gsum[k] / nb for k in ["embed", "niu1", "se1", "niu2", "se2", "lstm", "mha", "ffn", "out"]])
+        log_f.flush(); gn_f.flush()
+        print(f"epoch {epoch:3d} | val Q3 {v['q3']:.2f} Q8 {v['q8']:.2f} | {time.time() - t0:.0f}s")
+        if v["q8"] > best:
+            best, bad = v["q8"], 0; torch.save({"model": model.state_dict(), "args": vars(args)}, out / "best.pt")
+        else:
+            bad += 1
+            if bad >= args.patience: print("early stopping"); break
+    if args.test_dir:
+        run_test(out / "best.pt", args.test_dir, device, args.batch_size, out)
+
+
+def run_test(ckpt, test_dir, device, batch_size=8, out_dir=None):
+    ck = torch.load(ckpt, map_location=device)
+    model = NIUBiLSTM(max_dilation=ck["args"].get("max_dilation", 8)).to(device); model.load_state_dict(ck["model"])
+    r = evaluate(model, make_loader(ProteinDataset(test_dir), batch_size, False), device)
+    print(f"{test_dir}:  Q3 = {r['q3']:.2f}   Q8 = {r['q8']:.2f}")
+    if out_dir:
+        name = Path(test_dir).name
+        np.savetxt(Path(out_dir) / f"confusion_{name}.csv", r["cm"], fmt="%d", delimiter=",")
+    return r
+
+
+def smoke_test():
+    """Forward/backward pass on random data to check shapes and the parameter count."""
+    m = NIUBiLSTM(); print("parameters:", f"{count_params(m):,}")
+    X = torch.randn(3, 120, 54); mask = torch.zeros(3, 120, dtype=torch.bool)
+    for i, L in enumerate((120, 90, 60)): mask[i, :L] = True
+    y = torch.randint(0, 8, (3, 120)); y[~mask] = -100
+    loss = F.cross_entropy(m(X, mask).transpose(1, 2), y, ignore_index=-100); loss.backward()
+    print("logits OK, loss =", float(loss))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", nargs="?", choices=["train", "evaluate"])
+    ap.add_argument("--smoke-test", action="store_true")
+    ap.add_argument("--train_dir"); ap.add_argument("--val_dir"); ap.add_argument("--test_dir")
+    ap.add_argument("--out_dir", default="runs/exp"); ap.add_argument("--ckpt")
+    ap.add_argument("--epochs", type=int, default=150); ap.add_argument("--cosine_start", type=int, default=80)
+    ap.add_argument("--lr", type=float, default=1e-3); ap.add_argument("--l2", type=float, default=1e-5)
+    ap.add_argument("--patience", type=int, default=3); ap.add_argument("--batch_size", type=int, default=8)
+    ap.add_argument("--clip", type=float, default=0.0); ap.add_argument("--max_dilation", type=int, default=8)
+    ap.add_argument("--seed", type=int, default=42); ap.add_argument("--cpu", action="store_true")
+    a = ap.parse_args()
+    if a.smoke_test: return smoke_test()
+    if a.mode == "train": return train(a)
+    if a.mode == "evaluate":
+        return run_test(a.ckpt, a.test_dir, torch.device("cpu" if a.cpu or not torch.cuda.is_available() else "cuda"), a.batch_size)
+    ap.print_help()
+
+
+if __name__ == "__main__":
+    main()
